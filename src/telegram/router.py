@@ -7,9 +7,10 @@ OWNER_CHAT_ID. Роли — user / vip / creator (см. modules/users/service.py
 - новый chat_id при первом обращении заводит заявку ('pending') и
   создатель получает уведомление с /approve <chat_id> user|vip и
   /deny <chat_id>;
-- /status, /selftest, /selftest_all, /users, /approve, /deny, /block
-  доступны ТОЛЬКО создателю (см. _OWNER_ONLY_COMMANDS) — трогают
-  инфраструктуру сервера и/или управляют доступом других людей;
+- /status, /selftest, /selftest_all, /selftest_github_full, /users,
+  /approve, /deny, /block доступны ТОЛЬКО создателю (см.
+  _OWNER_ONLY_COMMANDS) — трогают инфраструктуру сервера и/или
+  управляют доступом других людей;
 - все ключи (LLM-провайдеры, поиск, GitHub) и самопамять — личные на
   chat_id, без исключений (см. llm/providers.py, modules/search/
   service.py, modules/github/service.py, modules/memory/self_memory.py).
@@ -47,6 +48,7 @@ from modules.github import service as github_service
 from modules.github.service import GitHubError
 from modules.github import editor as github_editor
 from modules.github.editor import EditError
+from modules.github import demo as github_demo
 from modules.diagnostics import service as diagnostics
 from modules.users import service as users_service
 from storage.db import usage_today_totals
@@ -90,7 +92,9 @@ def _cmd_help(chat_id: int | str, _args: str) -> None:
         "/status — память/нагрузка/диск\n"
         "/selftest — живая самопроверка (быстрая, 5 базовых проверок)\n"
         "/selftest_all — полная самопроверка (заметки, диалоги, "
-        "cron/напоминания, модели, GitHub round-trip)\n\n"
+        "cron/напоминания, модели, GitHub round-trip)\n"
+        "/selftest_github_full — тяжёлая отдельная проверка: создаёт "
+        "репозиторий, ветку, PR, мержит и удаляет всё за собой\n\n"
         if is_owner else ""
     )
     send_message(
@@ -137,7 +141,21 @@ def _cmd_help(chat_id: int | str, _args: str) -> None:
         "/pushcode owner/repo ветка путь/файл + код на след. строках — "
         "закоммитить готовый код\n"
         "/editcode owner/repo ветка + пути файлов + --- + инструкция — "
-        "модель сама перепишет файл(ы) и запушит одним коммитом\n\n"
+        "модель сама перепишет файл(ы) и запушит одним коммитом\n"
+        "/rmfile owner/repo ветка путь — удалить файл одним коммитом\n"
+        "/newrepo имя [public|private] [описание] — создать новый репозиторий\n"
+        "/initrepo owner/repo — первый коммит в уже существующем, но "
+        "полностью пустом репозитории\n"
+        "/lsrepo owner/repo [ветка] — список веток, или файлов в ветке\n"
+        "/makepr owner/repo source target Заголовок — открыть Pull Request\n"
+        "/mergepr owner/repo номер [squash|merge|rebase] — смержить PR\n"
+        "/checks owner/repo ветка-или-sha — статус проверок CI\n"
+        "/newissue owner/repo Заголовок\\nтекст — создать issue\n"
+        "/issuecomment owner/repo номер текст — прокомментировать issue\n"
+        "/githubdemo — лёгкая демонстрация: создаст демо-репозиторий, "
+        "ветку, коммит и откроет PR (ничего не удаляет)\n"
+        "/githubdemo_cleanup [owner/repo] — удалить демо-репозиторий "
+        "целиком (по умолчанию — последний из /githubdemo)\n\n"
         f"{owner_block}"
         "На любой другой текст отвечаю через LLM.",
     )
@@ -459,6 +477,50 @@ def _cmd_selftest_all(chat_id: int | str, _args: str) -> None:
     send_long_message(chat_id, diagnostics.run_selftest_all())
 
 
+def _cmd_selftest_github_full(chat_id: int | str, _args: str) -> None:
+    send_message(
+        chat_id,
+        "Запускаю полный цикл GitHub — создам отдельный репозиторий, "
+        "запушу и поправлю файл, открою и смержу PR, потом удалю "
+        "репозиторий целиком. С паузами между шагами (rate limit), "
+        "может занять до 20 секунд...",
+    )
+    send_long_message(chat_id, diagnostics.run_selftest_github_full())
+
+
+def _cmd_githubdemo(chat_id: int | str, _args: str) -> None:
+    send_message(
+        chat_id,
+        "Создаю демо-репозиторий с примером кода и открываю PR — "
+        "ничего не удаляю, можно будет посмотреть на GitHub. "
+        "Несколько секунд...",
+    )
+    try:
+        result = github_demo.run_demo(chat_id)
+    except GitHubError as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(
+        chat_id,
+        f"Готово!\nСовет дня в коде: «{result['tip']}»\n\n"
+        f"Репозиторий: {result['repo_url']}\n"
+        f"Ветка: {result['branch']}\n"
+        f"PR (не смёржен, можно посмотреть diff): {result['pr_url']}\n\n"
+        f"Когда насмотритесь — /githubdemo_cleanup уберёт весь "
+        f"демо-репозиторий целиком (или вручную на GitHub).",
+    )
+
+
+def _cmd_githubdemo_cleanup(chat_id: int | str, args: str) -> None:
+    repo = args.strip() or None
+    try:
+        deleted = github_demo.cleanup_demo(chat_id, repo)
+    except GitHubError as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(chat_id, f"Демо-репозиторий удалён: {deleted}")
+
+
 def _fmt_model_list(items: list[dict], header: str) -> str:
     lines = [f"🆓 {m['id']}" for m in items[:50]]
     more = f" (показаны первые {len(lines)} из {len(items)})" if len(items) > len(lines) else ""
@@ -613,6 +675,16 @@ def _cmd_setgithub(chat_id: int | str, args: str) -> None:
         return
     token = parts[0].strip()
     base_branch = parts[1].strip() if len(parts) > 1 else ""
+    if base_branch and not github_service.is_valid_branch_name(base_branch):
+        send_message(
+            chat_id,
+            f"«{base_branch}» не похоже на имя ветки (похоже на ссылку или "
+            "владелец/репозиторий). Нужно именно короткое имя ветки, "
+            "например main:\n/setgithub <токен> main\n\n"
+            "Если хотели задать тестовый репозиторий — это отдельная "
+            "команда: /setgithubtest владелец/репозиторий",
+        )
+        return
     github_service.set_credentials(chat_id, token, base_branch)
     suffix = f" Базовая ветка: {base_branch}" if base_branch else ""
     send_message(chat_id, f"GitHub-токен сохранён.{suffix}")
@@ -633,8 +705,10 @@ def _cmd_setgithubtest(chat_id: int | str, args: str) -> None:
             f"Сейчас настроено: {current or '(не задано)'}",
         )
         return
-    if "/" not in repo:
-        send_message(chat_id, "Формат должен быть владелец/репозиторий, например octocat/hello-world.")
+    try:
+        repo = github_service.parse_repo(repo)
+    except ValueError as e:
+        send_message(chat_id, str(e))
         return
     github_service.set_test_repo(chat_id, repo)
     send_message(chat_id, f"Тестовый репозиторий сохранён: {repo}")
@@ -731,6 +805,209 @@ def _cmd_editcode(chat_id: int | str, args: str) -> None:
         f"Готово ({branch_note}). Изменённые файлы:\n{files_list}\n\n"
         f"Коммит: {result['commit_url']}\nВетка: {result['branch_url']}",
     )
+
+
+def _cmd_newrepo(chat_id: int | str, args: str) -> None:
+    parts = args.split(maxsplit=2)
+    if not parts:
+        send_message(
+            chat_id,
+            "Использование: /newrepo имя [public|private] [описание]\n"
+            "По умолчанию — приватный репозиторий, сразу с первым коммитом "
+            "(README), можно сразу пушить в него как в обычный.",
+        )
+        return
+    name = parts[0]
+    private = True
+    rest = parts[1:]
+    if rest and rest[0].lower() in ("public", "private"):
+        private = rest[0].lower() == "private"
+        rest = rest[1:]
+    description = rest[0] if rest else ""
+    try:
+        result = github_service.create_repo(chat_id, name, private=private, description=description)
+    except GitHubError as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    visibility = "приватный" if private else "публичный"
+    send_message(chat_id, f"Репозиторий создан ({visibility}): {result['html_url']}")
+
+
+def _cmd_initrepo(chat_id: int | str, args: str) -> None:
+    repo = args.strip()
+    if not repo:
+        send_message(
+            chat_id,
+            "Использование: /initrepo owner/repo\n"
+            "Для УЖЕ существующего, но полностью пустого репозитория "
+            "(0 коммитов) — делает первый коммит (README), после чего "
+            "в него можно пушить обычными командами.",
+        )
+        return
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.init_empty_repo(chat_id, repo)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(chat_id, f"Первый коммит создан: {result['file_html_url']}")
+
+
+def _cmd_lsrepo(chat_id: int | str, args: str) -> None:
+    parts = args.split(maxsplit=1)
+    if not parts:
+        send_message(
+            chat_id,
+            "Использование:\n"
+            "/lsrepo owner/repo — список веток\n"
+            "/lsrepo owner/repo имя-ветки — список файлов в ветке",
+        )
+        return
+    try:
+        repo = github_service.parse_repo(parts[0])
+    except ValueError as e:
+        send_message(chat_id, str(e))
+        return
+    try:
+        if len(parts) > 1:
+            branch = parts[1].strip()
+            files = github_service.list_tree(chat_id, repo, branch)
+            listing = "\n".join(f"- {p}" for p in files) or "(пусто)"
+            send_message(chat_id, f"{repo}@{branch} — {len(files)} файл(ов):\n{listing}")
+        else:
+            branches = github_service.list_branches(chat_id, repo)
+            listing = "\n".join(f"- {b}" for b in branches) or "(веток нет)"
+            send_message(chat_id, f"{repo} — ветки:\n{listing}")
+    except GitHubError as e:
+        send_message(chat_id, f"Не получилось: {e}")
+
+
+def _cmd_rmfile(chat_id: int | str, args: str) -> None:
+    parts = args.split(maxsplit=2)
+    if len(parts) < 3:
+        send_message(
+            chat_id,
+            "Использование: /rmfile owner/repo имя-ветки путь/к/файлу\n"
+            "Удаляет один файл одним коммитом (ветка должна уже существовать).",
+        )
+        return
+    repo, branch, path = parts
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.delete_file(chat_id, repo, branch, path, message=f"Delete {path} via Telegram bot")
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(chat_id, f"Файл удалён.\nКоммит: {result['commit_url']}\nВетка: {result['branch_url']}")
+
+
+def _cmd_makepr(chat_id: int | str, args: str) -> None:
+    parts = args.split(maxsplit=3)
+    if len(parts) < 4:
+        send_message(
+            chat_id,
+            "Использование: /makepr owner/repo ветка-source ветка-target Заголовок PR",
+        )
+        return
+    repo, head, base, title = parts
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.create_pull_request(chat_id, repo, head, base, title)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    checks_note = ""
+    try:
+        checks = github_service.get_check_status(chat_id, repo, head)
+        if checks:
+            status_lines = "\n".join(f"  {name}: {status}" for name, status in checks.items())
+            checks_note = f"\n\nСтатус проверок:\n{status_lines}"
+    except GitHubError:
+        pass  # проверки необязательны для самого факта создания PR
+    send_message(chat_id, f"PR #{result['number']} создан: {result['html_url']}{checks_note}")
+
+
+def _cmd_mergepr(chat_id: int | str, args: str) -> None:
+    parts = args.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        send_message(
+            chat_id,
+            "Использование: /mergepr owner/repo номер-PR [squash|merge|rebase]\n"
+            "По умолчанию — squash.",
+        )
+        return
+    repo, number = parts[0], int(parts[1])
+    method = parts[2] if len(parts) > 2 else "squash"
+    if method not in ("squash", "merge", "rebase"):
+        send_message(chat_id, "Метод мержа должен быть squash, merge или rebase.")
+        return
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.merge_pull_request(chat_id, repo, number, method)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    if result["merged"]:
+        send_message(chat_id, f"PR #{number} смержен ({method}).")
+    else:
+        send_message(chat_id, f"Мерж не прошёл: {result['message'] or 'причина не указана GitHub'}")
+
+
+def _cmd_checks(chat_id: int | str, args: str) -> None:
+    parts = args.split()
+    if len(parts) != 2:
+        send_message(chat_id, "Использование: /checks owner/repo ветка-или-sha-коммита")
+        return
+    repo, ref = parts
+    try:
+        repo = github_service.parse_repo(repo)
+        checks = github_service.get_check_status(chat_id, repo, ref)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    if not checks:
+        send_message(chat_id, f"Для {repo}@{ref} проверок не найдено.")
+        return
+    status_lines = "\n".join(f"- {name}: {status}" for name, status in checks.items())
+    send_message(chat_id, f"Проверки для {repo}@{ref}:\n{status_lines}")
+
+
+def _cmd_newissue(chat_id: int | str, args: str) -> None:
+    if not args.strip():
+        send_message(
+            chat_id,
+            "Использование: /newissue owner/repo Заголовок\nтекст задачи со следующей строки (необязательно)",
+        )
+        return
+    header = args.split("\n", 1)
+    first_line = header[0].split(maxsplit=1)
+    if len(first_line) < 2:
+        send_message(chat_id, "Использование: /newissue owner/repo Заголовок")
+        return
+    repo, title = first_line
+    body = header[1] if len(header) > 1 else ""
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.create_issue(chat_id, repo, title, body)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(chat_id, f"Issue #{result['number']} создан: {result['html_url']}")
+
+
+def _cmd_issuecomment(chat_id: int | str, args: str) -> None:
+    parts = args.split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        send_message(chat_id, "Использование: /issuecomment owner/repo номер текст-комментария")
+        return
+    repo, number, body = parts[0], int(parts[1]), parts[2]
+    try:
+        repo = github_service.parse_repo(repo)
+        result = github_service.comment_issue(chat_id, repo, number, body)
+    except (ValueError, GitHubError) as e:
+        send_message(chat_id, f"Не получилось: {e}")
+        return
+    send_message(chat_id, f"Комментарий добавлен: {result['html_url']}")
 
 
 def _fmt_user_row(u: dict) -> str:
@@ -830,6 +1107,7 @@ COMMANDS: dict[str, CommandHandler] = {
     "/cronreset": _cmd_cronreset,
     "/selftest": _cmd_selftest,
     "/selftest_all": _cmd_selftest_all,
+    "/selftest_github_full": _cmd_selftest_github_full,
     "/models": _cmd_models_free,
     "/models_free": _cmd_models_free,
     "/models_all": _cmd_models_all,
@@ -842,6 +1120,17 @@ COMMANDS: dict[str, CommandHandler] = {
     "/setgithubtest": _cmd_setgithubtest,
     "/pushcode": _cmd_pushcode,
     "/editcode": _cmd_editcode,
+    "/newrepo": _cmd_newrepo,
+    "/initrepo": _cmd_initrepo,
+    "/lsrepo": _cmd_lsrepo,
+    "/rmfile": _cmd_rmfile,
+    "/makepr": _cmd_makepr,
+    "/mergepr": _cmd_mergepr,
+    "/checks": _cmd_checks,
+    "/newissue": _cmd_newissue,
+    "/issuecomment": _cmd_issuecomment,
+    "/githubdemo": _cmd_githubdemo,
+    "/githubdemo_cleanup": _cmd_githubdemo_cleanup,
     "/users": _cmd_users,
     "/approve": _cmd_approve,
     "/deny": _cmd_deny,
@@ -852,7 +1141,7 @@ COMMANDS: dict[str, CommandHandler] = {
 # на вызовы) или управляющие доступом других людей — доступны ТОЛЬКО
 # создателю, даже одобренным user/vip.
 _OWNER_ONLY_COMMANDS = {
-    "/status", "/selftest", "/selftest_all",
+    "/status", "/selftest", "/selftest_all", "/selftest_github_full",
     "/users", "/approve", "/deny", "/block",
     "/cronsecret", "/cronreset",
 }
