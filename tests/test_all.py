@@ -932,12 +932,58 @@ class TestDiagnostics(IsolatedDBTestCase):
              mock.patch("modules.search.service.get_active_provider_name", lambda chat_id: "keenable"), \
              mock.patch("llm.models.list_models", lambda chat_id: [{"id": "a", "name": "A", "free": True}]):
             report = diagnostics.run_selftest_all()
-
         self.assertIn("Cron / напоминания", report)
         self.assertIn("Заметки (round-trip)", report)
         self.assertIn("Диалоги (round-trip)", report)
         self.assertIn("Список моделей", report)
         self.assertIn("получено моделей от провайдера: 1", report)
+
+    def test_github_full_lifecycle_creates_and_deletes_repo(self):
+        import modules.diagnostics.service as diagnostics
+
+        config.GITHUB_TOKEN = "ghp_test"
+        calls = []
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            calls.append((method, url))
+            if url.endswith("/user/repos") and method == "POST":
+                return FakeResponse(json.dumps(
+                    {"full_name": "me/selftest-lifecycle-1", "html_url": "https://github.com/me/x", "default_branch": "main"}
+                ).encode())
+            if "/git/ref/heads/selftest-branch" in url:
+                raise http_error(url, 404)
+            if "/git/ref/heads/main" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "s"}}).encode())
+            if url.endswith("/git/refs") and method == "POST":
+                return FakeResponse(json.dumps({"ref": "refs/heads/selftest-branch"}).encode())
+            if "/contents/" in url and method == "GET":
+                raise http_error(url, 404)
+            if "/contents/" in url and method == "PUT":
+                return FakeResponse(json.dumps({"content": {"html_url": "https://x"}}).encode())
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps({"number": 1, "html_url": "https://github.com/me/x/pull/1"}).encode())
+            if url.endswith("/pulls/1/merge") and method == "PUT":
+                return FakeResponse(json.dumps({"merged": True, "message": ""}).encode())
+            if url.endswith("/repos/me/selftest-lifecycle-1") and method == "DELETE":
+                return FakeResponse(b"")
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen), mock.patch("time.sleep", lambda s: None):
+            report = diagnostics.run_selftest_github_full()
+
+        self.assertIn("✅", report)
+        self.assertIn("репозиторий создан", report)
+        self.assertIn("PR смержен", report)
+        self.assertIn("репозиторий удалён", report)
+        self.assertEqual(calls[-1], ("DELETE", "https://api.github.com/repos/me/selftest-lifecycle-1"))
+
+    def test_github_full_lifecycle_skipped_without_token(self):
+        import modules.diagnostics.service as diagnostics
+
+        config.GITHUB_TOKEN = ""
+        with self.assertRaises(diagnostics._Skip):
+            diagnostics._check_github_full_lifecycle()
 
 
 # ────────────────────────── LLM: оркестратор (REMEMBER + SEARCH теги) ──────────────────────────
@@ -1119,6 +1165,307 @@ class TestGitHubService(unittest.TestCase):
 
         self.assertEqual(blob_calls["n"], 2)  # ровно два blob'а — по одному на файл
         self.assertIn("new-commit", result["commit_url"])
+
+    def test_push_files_to_branch_delete_via_none_content(self):
+        from modules.github import service as gh
+
+        tree_bodies = []
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if "/git/ref/heads/multi" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "head-sha"}}).encode())
+            if "/git/commits/head-sha" in url:
+                return FakeResponse(json.dumps({"tree": {"sha": "base-tree"}}).encode())
+            if url.endswith("/git/trees"):
+                body = json.loads(req.data.decode())
+                tree_bodies.append(body)
+                return FakeResponse(json.dumps({"sha": "new-tree"}).encode())
+            if url.endswith("/git/commits") and method == "POST":
+                return FakeResponse(json.dumps({"sha": "new-commit"}).encode())
+            if "/git/refs/heads/multi" in url and method == "PATCH":
+                return FakeResponse(json.dumps({}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            gh.push_files_to_branch(1, "o/r", "multi", {"old.py": None}, "delete old.py")
+
+        self.assertEqual(tree_bodies[0]["tree"], [{"path": "old.py", "mode": "100644", "type": "blob", "sha": None}])
+
+    def test_delete_file_single_commit(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if "/contents/" in url and method == "GET":
+                return FakeResponse(json.dumps({"sha": "file-sha"}).encode())
+            if "/contents/" in url and method == "DELETE":
+                body = json.loads(req.data.decode())
+                self.assertEqual(body["sha"], "file-sha")
+                return FakeResponse(json.dumps({"commit": {"sha": "del-commit"}}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.delete_file(1, "o/r", "main", "old.py", "delete")
+
+        self.assertIn("del-commit", result["commit_url"])
+
+    def test_delete_file_missing_raises(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            raise http_error(req.full_url, 404)
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(gh.GitHubError):
+                gh.delete_file(1, "o/r", "main", "missing.py", "delete")
+
+    def test_create_repo(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.full_url, "https://api.github.com/user/repos")
+            body = json.loads(req.data.decode())
+            self.assertTrue(body["auto_init"])
+            return FakeResponse(json.dumps(
+                {"full_name": "me/new-repo", "html_url": "https://github.com/me/new-repo", "default_branch": "main"}
+            ).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.create_repo(1, "new-repo")
+
+        self.assertEqual(result["full_name"], "me/new-repo")
+
+    def test_init_empty_repo(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.get_method(), "PUT")
+            self.assertNotIn("branch", json.loads(req.data.decode()))
+            return FakeResponse(json.dumps(
+                {"content": {"html_url": "https://github.com/o/r/blob/main/README.md"}}
+            ).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.init_empty_repo(1, "o/r")
+
+        self.assertIn("README.md", result["file_html_url"])
+
+    def test_list_branches(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            return FakeResponse(json.dumps([{"name": "main"}, {"name": "dev"}]).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.list_branches(1, "o/r")
+
+        self.assertEqual(result, ["main", "dev"])
+
+    def test_list_tree(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url
+            if "/git/ref/heads/main" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "commit-sha"}}).encode())
+            if "/git/commits/commit-sha" in url:
+                return FakeResponse(json.dumps({"tree": {"sha": "tree-sha"}}).encode())
+            if "/git/trees/tree-sha" in url:
+                return FakeResponse(json.dumps({"tree": [
+                    {"path": "a.py", "type": "blob"},
+                    {"path": "sub", "type": "tree"},
+                    {"path": "sub/b.py", "type": "blob"},
+                ]}).encode())
+            raise AssertionError(f"Неожиданный запрос: {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.list_tree(1, "o/r", "main")
+
+        self.assertEqual(result, ["a.py", "sub/b.py"])  # только blob'ы, каталоги пропущены
+
+    def test_create_and_merge_pull_request(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps({"number": 7, "html_url": "https://github.com/o/r/pull/7"}).encode())
+            if url.endswith("/pulls/7/merge") and method == "PUT":
+                return FakeResponse(json.dumps({"merged": True, "message": "ok"}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            pr = gh.create_pull_request(1, "o/r", "feature", "main", "title")
+            merged = gh.merge_pull_request(1, "o/r", pr["number"])
+
+        self.assertEqual(pr["number"], 7)
+        self.assertTrue(merged["merged"])
+
+    def test_get_check_status(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            return FakeResponse(json.dumps({"check_runs": [
+                {"name": "tests", "status": "completed", "conclusion": "success"},
+                {"name": "lint", "status": "in_progress", "conclusion": None},
+            ]}).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            result = gh.get_check_status(1, "o/r", "feature")
+
+        self.assertEqual(result, {"tests": "success", "lint": "in_progress"})
+
+    def test_create_issue_and_comment(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/issues") and method == "POST":
+                return FakeResponse(json.dumps({"number": 3, "html_url": "https://github.com/o/r/issues/3"}).encode())
+            if url.endswith("/issues/3/comments") and method == "POST":
+                return FakeResponse(json.dumps({"html_url": "https://github.com/o/r/issues/3#comment"}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            issue = gh.create_issue(1, "o/r", "title", "body")
+            comment = gh.comment_issue(1, "o/r", issue["number"], "text")
+
+        self.assertEqual(issue["number"], 3)
+        self.assertIn("comment", comment["html_url"])
+
+    def test_parse_repo_accepts_url_and_owner_repo(self):
+        from modules.github import service as gh
+
+        self.assertEqual(gh.parse_repo("octocat/hello-world"), "octocat/hello-world")
+        self.assertEqual(gh.parse_repo("https://github.com/octocat/hello-world"), "octocat/hello-world")
+        self.assertEqual(gh.parse_repo("https://github.com/octocat/hello-world.git"), "octocat/hello-world")
+        with self.assertRaises(ValueError):
+            gh.parse_repo("not-a-repo-at-all")
+
+    def test_is_valid_branch_name_rejects_urls(self):
+        from modules.github import service as gh
+
+        self.assertTrue(gh.is_valid_branch_name("main"))
+        self.assertFalse(gh.is_valid_branch_name("https://github.com/o/r"))
+        self.assertFalse(gh.is_valid_branch_name(""))
+
+    def test_delete_repo(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.get_method(), "DELETE")
+            self.assertEqual(req.full_url, "https://api.github.com/repos/o/r")
+            return FakeResponse(b"")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            gh.delete_repo(1, "o/r")  # не бросает — этого достаточно
+
+    def test_close_pull_request(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.get_method(), "PATCH")
+            body = json.loads(req.data.decode())
+            self.assertEqual(body["state"], "closed")
+            return FakeResponse(b"{}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            gh.close_pull_request(1, "o/r", 5)
+
+    def test_delete_branch(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.get_method(), "DELETE")
+            self.assertIn("/git/refs/heads/feature", req.full_url)
+            return FakeResponse(b"{}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            gh.delete_branch(1, "o/r", "feature")
+
+
+class TestGitHubDemo(IsolatedDBTestCase):
+    def _fake_urlopen_factory(self):
+        state = {"repo_created": False}
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/user/repos") and method == "POST":
+                state["repo_created"] = True
+                return FakeResponse(json.dumps(
+                    {"full_name": "me/bot-demo-1", "html_url": "https://github.com/me/bot-demo-1", "default_branch": "main"}
+                ).encode())
+            if "/git/ref/heads/demo-tip-of-the-day" in url:
+                raise http_error(url, 404)
+            if "/git/ref/heads/main" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "s"}}).encode())
+            if url.endswith("/git/refs") and method == "POST":
+                return FakeResponse(json.dumps({"ref": "refs/heads/demo-tip-of-the-day"}).encode())
+            if "/contents/" in url and method == "GET":
+                raise http_error(url, 404)
+            if "/contents/" in url and method == "PUT":
+                return FakeResponse(json.dumps({"content": {"html_url": "https://x"}}).encode())
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps(
+                    {"number": 2, "html_url": "https://github.com/me/bot-demo-1/pull/2"}
+                ).encode())
+            if url.endswith("/repos/me/bot-demo-1") and method == "DELETE":
+                return FakeResponse(b"")
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        return fake_urlopen
+
+    def test_run_demo_without_token_raises(self):
+        from modules.github import demo, service as gh
+
+        with self.assertRaises(gh.GitHubError):
+            demo.run_demo(1)
+
+    def test_run_demo_creates_repo_branch_and_pr(self):
+        from modules.github import service as gh, demo
+
+        gh.set_credentials(1, "ghp_test")
+        with mock.patch("urllib.request.urlopen", self._fake_urlopen_factory()), \
+             mock.patch("time.sleep", lambda s: None):
+            result = demo.run_demo(1)
+
+        self.assertEqual(result["repo"], "me/bot-demo-1")
+        self.assertEqual(result["pr_number"], 2)
+        self.assertIn("tip", result)
+
+    def test_cleanup_demo_uses_last_created_repo(self):
+        from modules.github import service as gh, demo
+
+        gh.set_credentials(1, "ghp_test")
+        with mock.patch("urllib.request.urlopen", self._fake_urlopen_factory()), \
+             mock.patch("time.sleep", lambda s: None):
+            demo.run_demo(1)
+
+            deleted = demo.cleanup_demo(1)
+
+        self.assertEqual(deleted, "me/bot-demo-1")
+
+    def test_cleanup_demo_without_prior_run_raises(self):
+        from modules.github import service as gh, demo
+
+        gh.set_credentials(1, "ghp_test")
+        with self.assertRaises(gh.GitHubError):
+            demo.cleanup_demo(1)
+
+    def test_cleanup_demo_accepts_explicit_repo(self):
+        from modules.github import service as gh, demo
+
+        gh.set_credentials(1, "ghp_test")
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.get_method(), "DELETE")
+            self.assertEqual(req.full_url, "https://api.github.com/repos/owner/explicit-repo")
+            return FakeResponse(b"")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            deleted = demo.cleanup_demo(1, "owner/explicit-repo")
+        self.assertEqual(deleted, "owner/explicit-repo")
 
 
 class TestGitHubEditor(unittest.TestCase):
@@ -1545,6 +1892,144 @@ class TestRouterCommands(IsolatedDBTestCase):
     def test_pushcode_bad_format_gives_usage(self):
         self.router.handle_update(self._upd("/pushcode без переноса строки"))
         self.assertTrue(any("Использование" in t for _, t in self.sent))
+
+    def test_newrepo_command(self):
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.full_url, "https://api.github.com/user/repos")
+            return FakeResponse(json.dumps(
+                {"full_name": "me/x", "html_url": "https://github.com/me/x", "default_branch": "main"}
+            ).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/newrepo x public описание"))
+        self.assertTrue(any("создан" in t and "публичный" in t for _, t in self.sent))
+
+    def test_lsrepo_bad_repo_format_gives_error(self):
+        self.router.handle_update(self._upd("/lsrepo not-a-repo"))
+        self.assertTrue(any("Не удалось распознать репозиторий" in t for _, t in self.sent))
+
+    def test_lsrepo_branches(self):
+        def fake_urlopen(req, timeout=20):
+            return FakeResponse(json.dumps([{"name": "main"}]).encode())
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/lsrepo o/r"))
+        self.assertTrue(any("main" in t for _, t in self.sent))
+
+    def test_makepr_and_mergepr(self):
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps({"number": 9, "html_url": "https://github.com/o/r/pull/9"}).encode())
+            if "/commits/feat/check-runs" in url:
+                return FakeResponse(json.dumps({"check_runs": []}).encode())
+            if url.endswith("/pulls/9/merge") and method == "PUT":
+                return FakeResponse(json.dumps({"merged": True, "message": ""}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/makepr o/r feat main Заголовок PR"))
+        self.assertTrue(any("PR #9 создан" in t for _, t in self.sent))
+
+        self.sent.clear()
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/mergepr o/r 9"))
+        self.assertTrue(any("смержен" in t for _, t in self.sent))
+
+    def test_newissue_and_issuecomment(self):
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/issues") and method == "POST":
+                return FakeResponse(json.dumps({"number": 4, "html_url": "https://github.com/o/r/issues/4"}).encode())
+            if url.endswith("/issues/4/comments") and method == "POST":
+                return FakeResponse(json.dumps({"html_url": "https://github.com/o/r/issues/4#c"}).encode())
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/newissue o/r Баг в проде\nПодробности бага"))
+        self.assertTrue(any("Issue #4 создан" in t for _, t in self.sent))
+
+        self.sent.clear()
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/issuecomment o/r 4 разбираюсь"))
+        self.assertTrue(any("Комментарий добавлен" in t for _, t in self.sent))
+
+    def test_selftest_github_full_owner_only(self):
+        config.GITHUB_TOKEN = "ghp_test"
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/user/repos") and method == "POST":
+                return FakeResponse(json.dumps(
+                    {"full_name": "me/x", "html_url": "https://github.com/me/x", "default_branch": "main"}
+                ).encode())
+            if "/git/ref/heads/selftest-branch" in url:
+                raise http_error(url, 404)
+            if "/git/ref/heads/main" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "s"}}).encode())
+            if url.endswith("/git/refs") and method == "POST":
+                return FakeResponse(json.dumps({"ref": "refs/heads/selftest-branch"}).encode())
+            if "/contents/" in url and method == "GET":
+                raise http_error(url, 404)
+            if "/contents/" in url and method == "PUT":
+                return FakeResponse(json.dumps({"content": {"html_url": "https://x"}}).encode())
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps({"number": 1, "html_url": "https://github.com/me/x/pull/1"}).encode())
+            if url.endswith("/pulls/1/merge") and method == "PUT":
+                return FakeResponse(json.dumps({"merged": True, "message": ""}).encode())
+            if url.endswith("/repos/me/x") and method == "DELETE":
+                return FakeResponse(b"")
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        # Не-владелец — команда игнорируется/отклоняется
+        self.sent.clear()
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/selftest_github_full", chat_id=999))
+        self.assertFalse(any("репозиторий удалён" in t for _, t in self.sent))
+
+        # Владелец — проходит полный цикл
+        self.sent.clear()
+        with mock.patch("urllib.request.urlopen", fake_urlopen), mock.patch("time.sleep", lambda s: None):
+            self.router.handle_update(self._upd("/selftest_github_full"))
+        self.assertTrue(any("репозиторий удалён" in t for _, t in self.sent))
+
+    def test_githubdemo_and_cleanup(self):
+        from modules.github import service as gh_service
+
+        gh_service.set_credentials(1, "ghp_test")
+
+        def fake_urlopen(req, timeout=20):
+            method, url = req.get_method(), req.full_url
+            if url.endswith("/user/repos") and method == "POST":
+                return FakeResponse(json.dumps(
+                    {"full_name": "me/bot-demo-1", "html_url": "https://github.com/me/bot-demo-1", "default_branch": "main"}
+                ).encode())
+            if "/git/ref/heads/demo-tip-of-the-day" in url:
+                raise http_error(url, 404)
+            if "/git/ref/heads/main" in url:
+                return FakeResponse(json.dumps({"object": {"sha": "s"}}).encode())
+            if url.endswith("/git/refs") and method == "POST":
+                return FakeResponse(json.dumps({"ref": "refs/heads/demo-tip-of-the-day"}).encode())
+            if "/contents/" in url and method == "GET":
+                raise http_error(url, 404)
+            if "/contents/" in url and method == "PUT":
+                return FakeResponse(json.dumps({"content": {"html_url": "https://x"}}).encode())
+            if url.endswith("/pulls") and method == "POST":
+                return FakeResponse(json.dumps(
+                    {"number": 2, "html_url": "https://github.com/me/bot-demo-1/pull/2"}
+                ).encode())
+            if url.endswith("/repos/me/bot-demo-1") and method == "DELETE":
+                return FakeResponse(b"")
+            raise AssertionError(f"Неожиданный запрос: {method} {url}")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen), mock.patch("time.sleep", lambda s: None):
+            self.router.handle_update(self._upd("/githubdemo"))
+        self.assertTrue(any("bot-demo-1" in t for _, t in self.sent))
+
+        self.sent.clear()
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            self.router.handle_update(self._upd("/githubdemo_cleanup"))
+        self.assertTrue(any("удалён: me/bot-demo-1" in t for _, t in self.sent))
 
     def test_setsearchkey_and_setgithub_are_personal(self):
         from modules.search import service as search_service

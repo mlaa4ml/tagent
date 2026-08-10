@@ -185,8 +185,73 @@ def _check_github_roundtrip() -> str:
         "ping from /selftest_all", "Selftest ping (auto-cleanup)",
     )
     # Убираем за собой — тестовый репозиторий не должен зарастать ветками.
-    gh._request(_OWNER, "DELETE", f"/repos/{test_repo}/git/refs/heads/{branch}")
+    gh.delete_branch(_OWNER, test_repo, branch)
     return f"branch+commit+delete прошли ({result.get('file_html_url', '')})"
+
+
+# ── Полный жизненный цикл: отдельная тяжёлая проверка ──
+# Не входит ни в /selftest, ни в /selftest_all — своя команда
+# /selftest_github_full, потому что реально СОЗДАЁТ и УДАЛЯЕТ
+# репозиторий целиком (нужны права Administration: Read and write),
+# а не только ветку в уже выделенном тестовом репо, как
+# _check_github_roundtrip выше. Между мутирующими вызовами — пауза,
+# чтобы не упереться в secondary rate limit GitHub на создание/
+# изменение репозиториев (у GitHub нет официального фиксированного
+# лимита именно на создание репо, но практика показывает, что
+# частые мутации подряд иногда ловят такие ограничения).
+_LIFECYCLE_PAUSE_SECONDS = 2.5
+
+
+def _check_github_full_lifecycle() -> str:
+    import time as _time
+    from modules.github import service as gh
+
+    if not gh.get_token_for(_OWNER):
+        raise _Skip("GitHub-токен не задан (ни свой, ни GITHUB_TOKEN в .env)")
+
+    repo_name = f"selftest-lifecycle-{int(_time.time())}"
+    steps = []
+
+    repo_info = gh.create_repo(
+        _OWNER, repo_name, private=True,
+        description="Auto-created by /selftest_github_full — auto-deleted at the end of the same run",
+    )
+    repo = repo_info["full_name"]
+    base = repo_info["default_branch"]
+    steps.append(f"репозиторий создан ({repo})")
+    _time.sleep(_LIFECYCLE_PAUSE_SECONDS)
+
+    branch = "selftest-branch"
+    gh.push_file_to_branch(
+        _OWNER, repo, branch, "hello.py",
+        "print('hello from /selftest_github_full')\n",
+        "Add hello.py", base_branch=base,
+    )
+    steps.append("ветка создана, файл запушен")
+    _time.sleep(_LIFECYCLE_PAUSE_SECONDS)
+
+    gh.push_file_to_branch(
+        _OWNER, repo, branch, "hello.py",
+        "print('hello from /selftest_github_full — edited')\n",
+        "Edit hello.py",
+    )
+    steps.append("файл поправлен вторым коммитом")
+    _time.sleep(_LIFECYCLE_PAUSE_SECONDS)
+
+    pr = gh.create_pull_request(_OWNER, repo, branch, base, "Selftest lifecycle PR")
+    steps.append(f"PR #{pr['number']} открыт")
+    _time.sleep(_LIFECYCLE_PAUSE_SECONDS)
+
+    merge = gh.merge_pull_request(_OWNER, repo, pr["number"])
+    if not merge["merged"]:
+        raise RuntimeError(f"дошли до мержа, но PR не смержился: {merge['message']} (репозиторий {repo} НЕ удалён — приберите вручную)")
+    steps.append("PR смержен")
+    _time.sleep(_LIFECYCLE_PAUSE_SECONDS)
+
+    gh.delete_repo(_OWNER, repo)
+    steps.append("репозиторий удалён")
+
+    return " → ".join(steps)
 
 
 def run_selftest() -> str:
@@ -219,3 +284,18 @@ def run_selftest_all() -> str:
     ]
     lines = [_run_check(name, fn) for name, fn in checks]
     return "🩺 Полная самопроверка (реальные вызовы, не моки):\n\n" + "\n".join(lines)
+
+
+def run_selftest_github_full() -> str:
+    """Отдельная, самая тяжёлая GitHub-проверка — не входит ни в
+    /selftest, ни в /selftest_all, запускается только явно командой
+    /selftest_github_full. В отличие от _check_github_roundtrip (ветка
+    в уже существующем тестовом репо), эта САМА создаёт репозиторий,
+    правит в нём файл, открывает и мержит PR — и в конце удаляет
+    репозиторий целиком. Нужны права токена Administration:
+    Read and write в дополнение к Contents и Pull requests."""
+    line = _run_check(
+        "GitHub — полный цикл (репозиторий → ветка → правки → PR → merge → удаление)",
+        _check_github_full_lifecycle,
+    )
+    return "🩺 Полный цикл GitHub (создаёт и затем удаляет реальный репозиторий):\n\n" + line
