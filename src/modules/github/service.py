@@ -142,7 +142,7 @@ def get_base_branch_for(chat_id: int | str) -> str:
     return config.GITHUB_BASE_BRANCH
 
 
-def _request(chat_id: int | str, method: str, path: str, body: dict | None = None) -> dict:
+def _request(chat_id: int | str, method: str, path: str, body: dict | None = None, quiet_404: bool = False) -> dict:
     token = get_token_for(chat_id)
     if not token:
         raise GitHubError(
@@ -164,7 +164,14 @@ def _request(chat_id: int | str, method: str, path: str, body: dict | None = Non
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
         body_text = e.read().decode("utf-8", errors="replace")
-        log.error("GitHub API %s %s (chat_id=%s) -> HTTP %s: %s", method, path, chat_id, e.code, body_text)
+        if quiet_404 and e.code == 404:
+            # Ожидаемая проверка "существует ли уже branch/файл?" — 404
+            # тут означает "ещё нет, надо создать", а не сбой. INFO,
+            # а не ERROR, чтобы не пугать по логам зря (см. _ensure_branch,
+            # _get_existing_file_sha — они сами ловят и обрабатывают это).
+            log.info("GitHub API %s %s (chat_id=%s) -> HTTP 404 (ожидаемо, объект ещё не существует)", method, path, chat_id)
+        else:
+            log.error("GitHub API %s %s (chat_id=%s) -> HTTP %s: %s", method, path, chat_id, e.code, body_text)
         hint = ""
         if e.code == 409 and "git repository is empty" in body_text.lower():
             hint = (
@@ -173,21 +180,29 @@ def _request(chat_id: int | str, method: str, path: str, body: dict | None = Non
                 "коммит вручную (например, кнопкой «Add a README» на GitHub) "
                 "и повторите."
             )
+        elif e.code == 403 and "admin rights" in body_text.lower():
+            hint = (
+                " — у токена нет права Administration: Read and write на "
+                "этот репозиторий (нужно отдельно от Contents — для "
+                "удаления/переименования репозитория). Добавьте это право "
+                "токену на https://github.com/settings/personal-access-tokens "
+                "и заново пришлите его через /setgithub."
+            )
         raise GitHubError(f"GitHub вернул {e.code}: {body_text[:200]}{hint}") from e
     except urllib.error.URLError as e:
         log.error("GitHub network error (chat_id=%s): %s", chat_id, e)
         raise GitHubError("Не удалось связаться с GitHub API") from e
 
 
-def _get_branch_sha(chat_id: int | str, repo: str, branch: str) -> str:
+def _get_branch_sha(chat_id: int | str, repo: str, branch: str, quiet_404: bool = False) -> str:
     branch_q = urllib.parse.quote(branch, safe="")
-    data = _request(chat_id, "GET", f"/repos/{repo}/git/ref/heads/{branch_q}")
+    data = _request(chat_id, "GET", f"/repos/{repo}/git/ref/heads/{branch_q}", quiet_404=quiet_404)
     return data["object"]["sha"]
 
 
 def branch_exists(chat_id: int | str, repo: str, branch: str) -> bool:
     try:
-        _get_branch_sha(chat_id, repo, branch)
+        _get_branch_sha(chat_id, repo, branch, quiet_404=True)
         return True
     except GitHubError:
         return False
@@ -196,7 +211,7 @@ def branch_exists(chat_id: int | str, repo: str, branch: str) -> bool:
 def _ensure_branch(chat_id: int | str, repo: str, branch: str, base_branch: str) -> bool:
     """Возвращает True, если ветку пришлось создать."""
     try:
-        _get_branch_sha(chat_id, repo, branch)
+        _get_branch_sha(chat_id, repo, branch, quiet_404=True)  # просто проверка "уже есть?" — 404 тут ожидаем
         return False  # уже существует, ничего не создаём
     except GitHubError:
         pass
@@ -214,7 +229,7 @@ def _get_existing_file_sha(chat_id: int | str, repo: str, branch: str, path: str
     path_q = urllib.parse.quote(path)
     branch_q = urllib.parse.quote(branch, safe="")
     try:
-        data = _request(chat_id, "GET", f"/repos/{repo}/contents/{path_q}?ref={branch_q}")
+        data = _request(chat_id, "GET", f"/repos/{repo}/contents/{path_q}?ref={branch_q}", quiet_404=True)
         return data.get("sha")
     except GitHubError:
         return None
