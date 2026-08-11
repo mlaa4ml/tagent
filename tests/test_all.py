@@ -1384,6 +1384,17 @@ class TestGitHubService(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", fake_urlopen):
             gh.delete_branch(1, "o/r", "feature")
 
+    def test_delete_repo_403_gives_administration_scope_hint(self):
+        from modules.github import service as gh
+
+        def fake_urlopen(req, timeout=20):
+            raise http_error(req.full_url, 403, {"message": "Must have admin rights to Repository."})
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(gh.GitHubError) as ctx:
+                gh.delete_repo(1, "o/r")
+        self.assertIn("Administration", str(ctx.exception))
+
 
 class TestGitHubDemo(IsolatedDBTestCase):
     def _fake_urlopen_factory(self):
